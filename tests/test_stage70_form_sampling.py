@@ -162,5 +162,144 @@ class Stage70FormSamplingTests(unittest.TestCase):
         self.assertIsNone(phases["impact"]["time_seconds"])
 
 
+def load_process_video_harness(fps, total_frames, frame_limit=240):
+    """Load process_video with deterministic, in-memory video and analysis dependencies."""
+    node = function_node("process_video")
+    class TestHTTPException(Exception):
+        def __init__(self, status_code, detail):
+            super().__init__(str(detail))
+            self.status_code = status_code
+            self.detail = detail
+
+    class FakeFrame:
+        shape = (480, 640, 3)
+
+        def __init__(self, index):
+            self.index = index
+
+    class FakeCapture:
+        def __init__(self):
+            self.read_calls = 0
+            self.released = False
+            self.index = 0
+
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            if prop == 1:
+                return fps
+            if prop == 2:
+                return total_frames
+            return 0
+
+        def read(self):
+            self.read_calls += 1
+            if self.index >= total_frames:
+                return False, None
+            frame = FakeFrame(self.index)
+            self.index += 1
+            return True, frame
+
+        def release(self):
+            self.released = True
+
+    capture = FakeCapture()
+
+    class FakePose:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    cv2_stub = SimpleNamespace(
+        VideoCapture=lambda path: capture,
+        CAP_PROP_FPS=1,
+        CAP_PROP_FRAME_COUNT=2,
+        CAP_PROP_POS_FRAMES=3,
+        INTER_AREA=4,
+    )
+    np_stub = SimpleNamespace(mean=lambda values: sum(values) / len(values))
+    namespace = {
+        "cv2": cv2_stub,
+        "HTTPException": TestHTTPException,
+        "MAX_MATCH_SECONDS": 1200,
+        "MAX_SECONDS": 60,
+        "MATCH_SAMPLE_RATE": 2.0,
+        "MATCH_MAX_SAMPLES": 2400,
+        "FORM_SAMPLE_RATE": 4.0,
+        "FORM_MAX_SAMPLES": frame_limit,
+        "build_form_sampling_plan": self_plan := load_sampling_helpers()["build_form_sampling_plan"],
+        "advance_form_sampling_cursor": load_sampling_helpers()["advance_form_sampling_cursor"],
+        "mp_pose": SimpleNamespace(Pose=FakePose),
+        "analyze_frame": lambda frame, pose: {
+            "source_frame_index": frame.index,
+            "landmarks": {},
+        },
+        "has_adjacent_sample_timing": lambda *args: False,
+        "image_motion_per_width_per_second": lambda *args: None,
+        "build_kick_phase_candidates": lambda *args, **kwargs: {"phases": []},
+        "build_video_scan_quality": lambda sampled, detected: {
+            "sampled_video_frames": sampled, "pose_detected_frames": detected,
+        },
+        "build_form_capture_quality": lambda frames: {"status": "test"},
+        "camera_angle_guidance": lambda angle: {},
+        "np": np_stub,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]),
+                 "<stage70-process-video>", "exec"), namespace)
+    return namespace["process_video"], capture, namespace["TestHTTPException"]
+
+
+class Stage70ProcessVideoFpsValidationTests(unittest.TestCase):
+    def test_invalid_fps_stops_before_read_with_explicit_error_and_releases_capture(self):
+        expected_detail = "動画のFPSを取得できません。別形式の動画をお試しください。"
+        for fps in (0, None, float("nan"), float("inf"), -1):
+            with self.subTest(fps=fps):
+                process_video, capture, error_type = load_process_video_harness(
+                    fps, total_frames=1800
+                )
+                with self.assertRaises(error_type) as raised:
+                    process_video("fake.mp4", "form")
+                self.assertEqual(raised.exception.status_code, 422)
+                self.assertEqual(raised.exception.detail, expected_detail)
+                self.assertEqual(capture.read_calls, 0)
+                self.assertTrue(capture.released)
+
+    def test_30fps_process_video_reads_real_loop_at_four_fps_for_240_samples(self):
+        process_video, capture, _ = load_process_video_harness(
+            30.0, total_frames=1800
+        )
+        result = process_video("fake.mp4", "form")
+        summary = result["summary"]
+        frames = summary["frames"]
+        indices = [frame["source_frame_index"] for frame in frames]
+
+        self.assertEqual(len(frames), 240)
+        self.assertEqual(summary["sampling_interval_seconds"], 0.25)
+        self.assertEqual(summary["sampling_rate_fps"], 4.0)
+        self.assertEqual(indices[0], 0)
+        self.assertEqual(set(right - left for left, right in zip(indices, indices[1:])), {7, 8})
+        self.assertEqual(
+            [frame["time_seconds"] for frame in frames],
+            [round(index / 30.0, 2) for index in indices],
+        )
+        self.assertTrue(capture.released)
+
+    def test_valid_fps_duration_over_limit_is_rejected_before_read(self):
+        process_video, capture, error_type = load_process_video_harness(
+            30.0, total_frames=1801
+        )
+        with self.assertRaises(error_type) as raised:
+            process_video("fake.mp4", "form")
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(capture.read_calls, 0)
+        self.assertTrue(capture.released)
+
+
 if __name__ == "__main__":
     unittest.main()
