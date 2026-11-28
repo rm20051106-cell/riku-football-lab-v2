@@ -224,6 +224,7 @@ def load_process_video_harness(fps, total_frames, frame_limit=240):
         INTER_AREA=4,
     )
     np_stub = SimpleNamespace(mean=lambda values: sum(values) / len(values))
+    sampling_helpers = load_sampling_helpers()
     namespace = {
         "cv2": cv2_stub,
         "HTTPException": TestHTTPException,
@@ -233,8 +234,8 @@ def load_process_video_harness(fps, total_frames, frame_limit=240):
         "MATCH_MAX_SAMPLES": 2400,
         "FORM_SAMPLE_RATE": 4.0,
         "FORM_MAX_SAMPLES": frame_limit,
-        "build_form_sampling_plan": self_plan := load_sampling_helpers()["build_form_sampling_plan"],
-        "advance_form_sampling_cursor": load_sampling_helpers()["advance_form_sampling_cursor"],
+        "build_form_sampling_plan": sampling_helpers["build_form_sampling_plan"],
+        "advance_form_sampling_cursor": sampling_helpers["advance_form_sampling_cursor"],
         "mp_pose": SimpleNamespace(Pose=FakePose),
         "analyze_frame": lambda frame, pose: {
             "source_frame_index": frame.index,
