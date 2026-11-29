@@ -64,6 +64,67 @@ class FakeLandmarkerContext:
         return False
 
 
+class FakeFrame:
+    shape = (480, 640, 3)
+
+
+class ReadableFakeCapture(FakeCapture):
+    def read(self):
+        if self.read_error:
+            raise RuntimeError("frame read failed")
+        return True, FakeFrame()
+
+
+class FailingGrabCapture(FakeCapture):
+    def grab(self):
+        raise RuntimeError("grab failed")
+
+
+class FailingSetCapture(FakeCapture):
+    def set(self, *args):
+        raise RuntimeError("seek failed")
+
+
+class FakeProcessingLandmarker(FakeLandmarkerContext):
+    def __init__(self, detect_error=None):
+        self.detect_error = detect_error
+
+    def detect_for_video(self, image, timestamp_ms):
+        if self.detect_error:
+            raise self.detect_error
+        return SimpleNamespace(pose_landmarks=[])
+
+
+def configure_match_frame_namespace(
+    namespace,
+    iterator,
+    detect_error=None,
+    cvt_error=None,
+    sample_limit=10,
+):
+    namespace["build_match_sampling_plan"] = lambda fps, total: {
+        "frame_interval": 1,
+        "sampling_interval_seconds": 1,
+        "sample_limit": sample_limit,
+    }
+    namespace["iter_sampled_video_frames"] = iterator
+
+    def convert_frame(frame, code):
+        if cvt_error:
+            raise cvt_error
+        return object()
+
+    namespace["cv2"].COLOR_BGR2RGB = 4
+    namespace["cv2"].cvtColor = convert_frame
+    namespace["mp"] = SimpleNamespace(
+        Image=lambda **kwargs: object(),
+        ImageFormat=SimpleNamespace(SRGB="SRGB"),
+    )
+    namespace["mp_vision"].PoseLandmarker.create_from_options = (
+        lambda options: FakeProcessingLandmarker(detect_error)
+    )
+
+
 def common_namespace(capture, options_error=False, iterator_error=False):
     def make_options(**kwargs):
         if options_error:
@@ -146,11 +207,112 @@ class MatchCaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(capture.release_calls, 1)
 
 
+    def run_match_with_frames(
+        self,
+        capture,
+        iterator,
+        detect_error=None,
+        cvt_error=None,
+        sample_limit=10,
+    ):
+        namespace = common_namespace(capture)
+        configure_match_frame_namespace(
+            namespace,
+            iterator,
+            detect_error=detect_error,
+            cvt_error=cvt_error,
+            sample_limit=sample_limit,
+        )
+        fn = load_function("process_match_video", namespace)
+        return fn("fake.mp4")
+
+    def test_match_iterator_failure_after_first_frame_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+
+        def frames(*args):
+            yield 0, FakeFrame()
+            raise RuntimeError("iterator failed after first frame")
+
+        with self.assertRaisesRegex(RuntimeError, "after first frame"):
+            self.run_match_with_frames(capture, frames)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_grab_failure_releases_capture(self):
+        capture = FailingGrabCapture(fps=30, total=300)
+
+        def frames(*args):
+            yield 0, FakeFrame()
+
+        with self.assertRaisesRegex(RuntimeError, "grab failed"):
+            self.run_match_with_frames(
+                capture,
+                frames,
+                sample_limit=1,
+            )
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_cvtcolor_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+
+        def frames(*args):
+            yield 0, FakeFrame()
+
+        with self.assertRaisesRegex(RuntimeError, "cvtColor failed"):
+            self.run_match_with_frames(
+                capture,
+                frames,
+                cvt_error=RuntimeError("cvtColor failed"),
+            )
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_pose_inference_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+
+        def frames(*args):
+            yield 0, FakeFrame()
+
+        with self.assertRaisesRegex(RuntimeError, "inference failed"):
+            self.run_match_with_frames(
+                capture,
+                frames,
+                detect_error=RuntimeError("inference failed"),
+            )
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_duration_limit_releases_capture(self):
+        capture = FakeCapture(fps=1, total=1201)
+        with self.assertRaises(FakeHTTPException) as raised:
+            self.run_match(capture)
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(capture.release_calls, 1)
+
+
 class DenseCandidateCaptureLifecycleTests(unittest.TestCase):
     def run_candidate(self, capture, options_error=False):
         namespace = common_namespace(capture, options_error=options_error)
         fn = load_function("analyze_candidate_clip_dense", namespace)
         return fn("fake.mp4", max_samples=1)
+
+    def test_candidate_set_failure_releases_capture(self):
+        capture = FailingSetCapture(fps=30, total=300)
+        with self.assertRaisesRegex(RuntimeError, "seek failed"):
+            self.run_candidate(capture)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_cvtcolor_failure_releases_capture(self):
+        capture = ReadableFakeCapture(fps=30, total=300)
+        namespace = common_namespace(capture)
+        namespace["cv2"].COLOR_BGR2RGB = 4
+
+        def fail_convert(frame, code):
+            raise RuntimeError("cvtColor failed")
+
+        namespace["cv2"].cvtColor = fail_convert
+        fn = load_function("analyze_candidate_clip_dense", namespace)
+
+        with self.assertRaisesRegex(RuntimeError, "cvtColor failed"):
+            fn("fake.mp4", max_samples=1)
+        self.assertEqual(capture.release_calls, 1)
 
     def test_candidate_open_failure_releases_capture(self):
         capture = FakeCapture(opened=False)
