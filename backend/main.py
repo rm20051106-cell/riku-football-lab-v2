@@ -865,52 +865,50 @@ def should_run_match_jersey_ocr(sample_index, every=10):
 
 def process_match_video(path: str, progress_callback=None, jersey_numbers=None, max_poses=8):
     cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
-        raise HTTPException(status_code=400, detail="動画を開けませんでした。MP4など一般的な形式でお試しください。")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    duration = total_frames / fps if fps > 0 else 0
-    if duration > MAX_MATCH_SECONDS:
-        cap.release()
-        raise HTTPException(status_code=413, detail=f"試合動画は{MAX_MATCH_SECONDS}秒以内にしてください。")
-    if not os.path.exists(POSE_LANDMARKER_MODEL):
-        cap.release()
-        raise HTTPException(status_code=503, detail="複数選手検出モデルが見つかりません。サーバーの再デプロイが必要です。")
-    sampling_plan = build_match_sampling_plan(fps, total_frames)
-    interval = sampling_plan["frame_interval"]
-    actual_interval = sampling_plan["sampling_interval_seconds"]
-    sample_limit = sampling_plan["sample_limit"]
-    targets = [x.strip() for x in (jersey_numbers or "10,74").replace("；", ",").split(",") if x.strip()]
-    frames, people_per_frame, jersey_counts = [], [], {}
-    scan_timing = {
-        "sampled_frame_decode_seconds": 0.0,
-        "skipped_frame_grab_seconds": 0.0,
-        "skipped_frames_decoded": 0,
-        "resize_seconds": 0.0,
-        "image_preparation_seconds": 0.0,
-        "pose_inference_seconds": 0.0,
-        "landmark_postprocess_seconds": 0.0,
-        "pose_geometry_seconds": 0.0,
-        "jersey_ocr_seconds": 0.0,
-        "jersey_ocr_calls": 0,
-        "jersey_ocr_success_calls": 0,
-        "jersey_ocr_no_candidate_calls": 0,
-        "jersey_ocr_exception_calls": 0,
-        "pose_person_count": 0,
-        "person_track_association_seconds": 0.0,
-        "foot_motion_feature_seconds": 0.0,
-    }
-    pose_inference_latencies = []
-    sample_index = 0
-    options = mp_vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL),
-        running_mode=mp_vision.RunningMode.VIDEO,
-        num_poses=max(1, min(8, int(max_poses))),
-        min_pose_detection_confidence=0.35,
-        min_pose_presence_confidence=0.35,
-        min_tracking_confidence=0.35,
-    )
     try:
+        if not cap.isOpened():
+            raise HTTPException(status_code=400, detail="動画を開けませんでした。MP4など一般的な形式でお試しください。")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = total_frames / fps if fps > 0 else 0
+        if duration > MAX_MATCH_SECONDS:
+            raise HTTPException(status_code=413, detail=f"試合動画は{MAX_MATCH_SECONDS}秒以内にしてください。")
+        if not os.path.exists(POSE_LANDMARKER_MODEL):
+            raise HTTPException(status_code=503, detail="複数選手検出モデルが見つかりません。サーバーの再デプロイが必要です。")
+        sampling_plan = build_match_sampling_plan(fps, total_frames)
+        interval = sampling_plan["frame_interval"]
+        actual_interval = sampling_plan["sampling_interval_seconds"]
+        sample_limit = sampling_plan["sample_limit"]
+        targets = [x.strip() for x in (jersey_numbers or "10,74").replace("；", ",").split(",") if x.strip()]
+        frames, people_per_frame, jersey_counts = [], [], {}
+        scan_timing = {
+            "sampled_frame_decode_seconds": 0.0,
+            "skipped_frame_grab_seconds": 0.0,
+            "skipped_frames_decoded": 0,
+            "resize_seconds": 0.0,
+            "image_preparation_seconds": 0.0,
+            "pose_inference_seconds": 0.0,
+            "landmark_postprocess_seconds": 0.0,
+            "pose_geometry_seconds": 0.0,
+            "jersey_ocr_seconds": 0.0,
+            "jersey_ocr_calls": 0,
+            "jersey_ocr_success_calls": 0,
+            "jersey_ocr_no_candidate_calls": 0,
+            "jersey_ocr_exception_calls": 0,
+            "pose_person_count": 0,
+            "person_track_association_seconds": 0.0,
+            "foot_motion_feature_seconds": 0.0,
+        }
+        pose_inference_latencies = []
+        sample_index = 0
+        options = mp_vision.PoseLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_poses=max(1, min(8, int(max_poses))),
+            min_pose_detection_confidence=0.35,
+            min_pose_presence_confidence=0.35,
+            min_tracking_confidence=0.35,
+        )
         with mp_vision.PoseLandmarker.create_from_options(options) as landmarker:
             for current_frame_idx, frame in iter_sampled_video_frames(cap, interval, sample_limit, scan_timing):
                 sample_index += 1
@@ -1607,24 +1605,24 @@ def extract_candidate_clips(video_path, job_id, candidates, duration, timing_met
 def analyze_candidate_clip_dense(clip_path, jersey_numbers=None, sample_rate=1.5, max_samples=16):
     """Re-scan a short movement candidate at a denser rate and summarize provisional tracks."""
     cap = cv2.VideoCapture(clip_path)
-    if not cap.isOpened():
-        raise RuntimeError("候補動画を開けませんでした。")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    duration = total / fps if fps > 0 else 0
-    interval = max(1, int(round(fps / sample_rate))) if fps > 0 else 1
-    actual_rate = fps / interval if fps > 0 else sample_rate
-    targets = [x.strip() for x in (jersey_numbers or "10,74").replace("；", ",").split(",") if x.strip()]
-    frames, jersey_counts, people_counts = [], {}, []
-    options = mp_vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL),
-        running_mode=mp_vision.RunningMode.VIDEO,
-        num_poses=8,
-        min_pose_detection_confidence=0.35,
-        min_pose_presence_confidence=0.35,
-        min_tracking_confidence=0.35,
-    )
     try:
+        if not cap.isOpened():
+            raise RuntimeError("候補動画を開けませんでした。")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        duration = total / fps if fps > 0 else 0
+        interval = max(1, int(round(fps / sample_rate))) if fps > 0 else 1
+        actual_rate = fps / interval if fps > 0 else sample_rate
+        targets = [x.strip() for x in (jersey_numbers or "10,74").replace("；", ",").split(",") if x.strip()]
+        frames, jersey_counts, people_counts = [], {}, []
+        options = mp_vision.PoseLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_poses=8,
+            min_pose_detection_confidence=0.35,
+            min_pose_presence_confidence=0.35,
+            min_tracking_confidence=0.35,
+        )
         with mp_vision.PoseLandmarker.create_from_options(options) as landmarker:
             sample_index = 0
             frame_index = 0
