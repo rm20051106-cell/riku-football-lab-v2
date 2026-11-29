@@ -1247,7 +1247,7 @@ def process_video(path: str, mode: str, camera_angle: str = "未選択", progres
         duration = total_frames / fps if fps > 0 else 0
         allowed_seconds = MAX_MATCH_SECONDS if mode == "match" else MAX_SECONDS
         if duration > allowed_seconds:
-            raise HTTPException(status_code=413, detail=f"動画が長すぎます。{mode}解析は{allowed_seconds}秒以内にしてください。")
+                raise HTTPException(status_code=413, detail=f"動画が長すぎます。{mode}解析は{allowed_seconds}秒以内にしてください。")
         # Match scanning remains unchanged; form analysis uses a separate 4fps bounded plan.
         if mode == "match":
             target_sample_rate = MATCH_SAMPLE_RATE
@@ -1299,86 +1299,88 @@ def process_video(path: str, mode: str, camera_angle: str = "未選択", progres
                                        **metrics})
                     if progress_callback and duration > 0:
                         progress_callback(min(90, 15 + int(75 * min(1.0, (current_frame_idx / fps if fps > 0 else 0) / duration))))
-        if not frames:
-            raise HTTPException(status_code=422, detail="人物の姿勢を検出できませんでした。人物全身が見える明るい動画で再試行してください。")
-        knees = [x[k] for x in frames for k in ("left_knee_angle_deg", "right_knee_angle_deg") if x.get(k) is not None]
-        trunks = [x["trunk_lean_image_angle_deg"] for x in frames if x.get("trunk_lean_image_angle_deg") is not None]
-        hips = [x[k] for x in frames for k in ("left_hip_angle_deg", "right_hip_angle_deg") if x.get(k) is not None]
-        # Estimate ankle/foot landmark movement after converting normalized x/y to pixel geometry.
-        # Values are frame-widths per second, not real-world speed; camera motion and perspective affect them.
-        for i, current in enumerate(frames):
-            for side in ("left", "right"):
-                key = side + "_foot_index"
-                prev = frames[i - 1] if i > 0 else None
-                a = current.get("landmarks", {}).get(key)
-                b = prev.get("landmarks", {}).get(key) if prev else None
-                dt = (current.get("time_seconds", 0) - prev.get("time_seconds", 0)) if prev else 0
-                adjacent_sample = has_adjacent_sample_timing(
-                    current.get("time_seconds"), prev.get("time_seconds"), actual_interval
-                ) if prev else False
-                if a and b and adjacent_sample and a[2] >= 0.5 and b[2] >= 0.5:
-                    current[side + "_foot_image_motion_per_sec"] = image_motion_per_width_per_second(a, b, dt, frame.shape[1], frame.shape[0])
-                else:
-                    current[side + "_foot_image_motion_per_sec"] = None
-        kick_phase_candidates = build_kick_phase_candidates(frames, actual_interval, preferred_foot=preferred_foot) if mode == "form" else None
-        summary = {
-            "sampled_pose_frames": len(frames),
-            "video_scan_quality": build_video_scan_quality(sampled_video_frames, pose_detected_frames),
-            "duration_seconds": round(duration, 2),
-            "average_left_right_knee_angle_deg": round(float(np.mean(knees)), 1) if knees else None,
-            "average_trunk_lean_image_angle_deg": round(float(np.mean(trunks)), 1) if trunks else None,
-            "average_left_right_hip_angle_deg": round(float(np.mean(hips)), 1) if hips else None,
-            "sampling_interval_seconds": round(actual_interval, 3),
-            "sampling_rate_fps": round(1 / actual_interval, 2) if actual_interval > 0 else None,
-            "frames": frames,
-        }
-        if mode == "form":
-            summary["capture_quality"] = build_form_capture_quality(frames)
-            summary["kick_phase_candidates"] = kick_phase_candidates
-        if mode == "match":
-            jersey_counts = {}
-            for frame_data in frames:
-                for item in frame_data.get("jersey_ocr_candidates", []):
-                    number = item.get("number")
-                    if number:
-                        jersey_counts[number] = jersey_counts.get(number, 0) + 1
-            summary["jersey_ocr_summary"] = {
-                "candidate_frame_counts": jersey_counts,
-                "note": "姿勢検出できた1人分の胴体領域に対するOCR候補です。複数選手の検出・追跡や本人確認ではありません。"
-            }
-        if mode == "form":
-            summary["measurement_provenance"] = {
-                "source": "MediaPipe Pose landmark geometry",
-                "visibility_threshold": 0.5,
-                "quality_field": "frames[].metric_quality",
-                "ai_measured": ["可視性条件を満たした膝・股関節角度", "画像上の体幹傾き", "画像座標上の足先移動量"],
-                "manual_review_required": ["軸足とボールの距離", "インパクト時の接触位置・時刻", "キック速度", "狙ったコース", "フォームの良否"],
-                "note": "可視性が不足する関節角度はnullとして扱い、平均値から除外します。"
-            }
-            tips = []
-            if summary["average_left_right_knee_angle_deg"] is not None:
-                tips.append("膝角度は映像上の推定値です。蹴る瞬間の軸足・膝の曲がりを、正面と横からの動画で比較してください。")
-            if summary["average_left_right_hip_angle_deg"] is not None:
-                tips.append("股関節角度（左右平均・画像上の推定）も算出しました。蹴る直前からインパクト後までの変化を確認してください。")
-            tips.append("体幹の傾きは画像上の推定値です。カメラ位置・遠近・選手の向きで変わるため、数値だけで良し悪しを断定しません。")
-            tips.append("足先の画像上の移動量も参考値として算出しますが、実速度ではありません。カメラ移動・遠近・遮蔽の影響を受けます。")
-            tips.append("この解析では軸足とボールの距離、足とボールの接触位置、インパクト時刻、キック速度、狙ったコースは自動判定していません。")
-            summary["feedback"] = tips
-            summary["camera_angle_guidance"] = camera_angle_guidance(camera_angle)
-            summary["camera_angle"] = camera_angle
-        else:
-            summary["feedback"] = [
-                "この段階では動画全体を低頻度でスキャンし、画面内で検出できた人物の姿勢を記録します。",
-                "背番号OCRは姿勢検出した1人分の胴体領域から10・74などの数字を読む試験機能です。読み取りミスや見逃しがあり、本人確認には使えません。",
-                "複数選手の同時検出・追跡、陸玖本人の個体識別、プレー内容の自動判定、ハイライト編集は今後の開発段階です。",
-                "姿勢検出フレームは陸玖本人と確認されたものではありません。"
-            ]
-            summary["scan_type"] = "full_video_coarse_pose_scan"
-            summary["identity_confirmed"] = False
-        return {"ok": True, "mode": mode, "engine": "MediaPipe Pose (open-source)", "summary": summary}
+        cap.release()
 
     finally:
         cap.release()
+    if not frames:
+        raise HTTPException(status_code=422, detail="人物の姿勢を検出できませんでした。人物全身が見える明るい動画で再試行してください。")
+    knees = [x[k] for x in frames for k in ("left_knee_angle_deg", "right_knee_angle_deg") if x.get(k) is not None]
+    trunks = [x["trunk_lean_image_angle_deg"] for x in frames if x.get("trunk_lean_image_angle_deg") is not None]
+    hips = [x[k] for x in frames for k in ("left_hip_angle_deg", "right_hip_angle_deg") if x.get(k) is not None]
+    # Estimate ankle/foot landmark movement after converting normalized x/y to pixel geometry.
+    # Values are frame-widths per second, not real-world speed; camera motion and perspective affect them.
+    for i, current in enumerate(frames):
+        for side in ("left", "right"):
+            key = side + "_foot_index"
+            prev = frames[i - 1] if i > 0 else None
+            a = current.get("landmarks", {}).get(key)
+            b = prev.get("landmarks", {}).get(key) if prev else None
+            dt = (current.get("time_seconds", 0) - prev.get("time_seconds", 0)) if prev else 0
+            adjacent_sample = has_adjacent_sample_timing(
+                current.get("time_seconds"), prev.get("time_seconds"), actual_interval
+            ) if prev else False
+            if a and b and adjacent_sample and a[2] >= 0.5 and b[2] >= 0.5:
+                current[side + "_foot_image_motion_per_sec"] = image_motion_per_width_per_second(a, b, dt, frame.shape[1], frame.shape[0])
+            else:
+                current[side + "_foot_image_motion_per_sec"] = None
+    kick_phase_candidates = build_kick_phase_candidates(frames, actual_interval, preferred_foot=preferred_foot) if mode == "form" else None
+    summary = {
+        "sampled_pose_frames": len(frames),
+        "video_scan_quality": build_video_scan_quality(sampled_video_frames, pose_detected_frames),
+        "duration_seconds": round(duration, 2),
+        "average_left_right_knee_angle_deg": round(float(np.mean(knees)), 1) if knees else None,
+        "average_trunk_lean_image_angle_deg": round(float(np.mean(trunks)), 1) if trunks else None,
+        "average_left_right_hip_angle_deg": round(float(np.mean(hips)), 1) if hips else None,
+        "sampling_interval_seconds": round(actual_interval, 3),
+        "sampling_rate_fps": round(1 / actual_interval, 2) if actual_interval > 0 else None,
+        "frames": frames,
+    }
+    if mode == "form":
+        summary["capture_quality"] = build_form_capture_quality(frames)
+        summary["kick_phase_candidates"] = kick_phase_candidates
+    if mode == "match":
+        jersey_counts = {}
+        for frame_data in frames:
+            for item in frame_data.get("jersey_ocr_candidates", []):
+                number = item.get("number")
+                if number:
+                    jersey_counts[number] = jersey_counts.get(number, 0) + 1
+        summary["jersey_ocr_summary"] = {
+            "candidate_frame_counts": jersey_counts,
+            "note": "姿勢検出できた1人分の胴体領域に対するOCR候補です。複数選手の検出・追跡や本人確認ではありません。"
+        }
+    if mode == "form":
+        summary["measurement_provenance"] = {
+            "source": "MediaPipe Pose landmark geometry",
+            "visibility_threshold": 0.5,
+            "quality_field": "frames[].metric_quality",
+            "ai_measured": ["可視性条件を満たした膝・股関節角度", "画像上の体幹傾き", "画像座標上の足先移動量"],
+            "manual_review_required": ["軸足とボールの距離", "インパクト時の接触位置・時刻", "キック速度", "狙ったコース", "フォームの良否"],
+            "note": "可視性が不足する関節角度はnullとして扱い、平均値から除外します。"
+        }
+        tips = []
+        if summary["average_left_right_knee_angle_deg"] is not None:
+            tips.append("膝角度は映像上の推定値です。蹴る瞬間の軸足・膝の曲がりを、正面と横からの動画で比較してください。")
+        if summary["average_left_right_hip_angle_deg"] is not None:
+            tips.append("股関節角度（左右平均・画像上の推定）も算出しました。蹴る直前からインパクト後までの変化を確認してください。")
+        tips.append("体幹の傾きは画像上の推定値です。カメラ位置・遠近・選手の向きで変わるため、数値だけで良し悪しを断定しません。")
+        tips.append("足先の画像上の移動量も参考値として算出しますが、実速度ではありません。カメラ移動・遠近・遮蔽の影響を受けます。")
+        tips.append("この解析では軸足とボールの距離、足とボールの接触位置、インパクト時刻、キック速度、狙ったコースは自動判定していません。")
+        summary["feedback"] = tips
+        summary["camera_angle_guidance"] = camera_angle_guidance(camera_angle)
+        summary["camera_angle"] = camera_angle
+    else:
+        summary["feedback"] = [
+            "この段階では動画全体を低頻度でスキャンし、画面内で検出できた人物の姿勢を記録します。",
+            "背番号OCRは姿勢検出した1人分の胴体領域から10・74などの数字を読む試験機能です。読み取りミスや見逃しがあり、本人確認には使えません。",
+            "複数選手の同時検出・追跡、陸玖本人の個体識別、プレー内容の自動判定、ハイライト編集は今後の開発段階です。",
+            "姿勢検出フレームは陸玖本人と確認されたものではありません。"
+        ]
+        summary["scan_type"] = "full_video_coarse_pose_scan"
+        summary["identity_confirmed"] = False
+    return {"ok": True, "mode": mode, "engine": "MediaPipe Pose (open-source)", "summary": summary}
+
 @app.get("/")
 def root():
     return {"service": APP_NAME, "status": "ready", "docs": "/docs", "free_tier_note": "CPU/video limits apply"}
