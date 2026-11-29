@@ -162,7 +162,7 @@ class Stage70FormSamplingTests(unittest.TestCase):
         self.assertIsNone(phases["impact"]["time_seconds"])
 
 
-def load_process_video_harness(fps, total_frames, frame_limit=240):
+def load_process_video_harness(fps, total_frames, frame_limit=240, capture_opened=True, analyze_frame_fn=None):
     """Load process_video with deterministic, in-memory video and analysis dependencies."""
     node = function_node("process_video")
     class TestHTTPException(Exception):
@@ -184,7 +184,7 @@ def load_process_video_harness(fps, total_frames, frame_limit=240):
             self.index = 0
 
         def isOpened(self):
-            return True
+            return capture_opened
 
         def get(self, prop):
             if prop == 1:
@@ -237,10 +237,10 @@ def load_process_video_harness(fps, total_frames, frame_limit=240):
         "build_form_sampling_plan": sampling_helpers["build_form_sampling_plan"],
         "advance_form_sampling_cursor": sampling_helpers["advance_form_sampling_cursor"],
         "mp_pose": SimpleNamespace(Pose=FakePose),
-        "analyze_frame": lambda frame, pose: {
+        "analyze_frame": analyze_frame_fn or (lambda frame, pose: {
             "source_frame_index": frame.index,
             "landmarks": {},
-        },
+        }),
         "has_adjacent_sample_timing": lambda *args: False,
         "image_motion_per_width_per_second": lambda *args: None,
         "build_kick_phase_candidates": lambda *args, **kwargs: {"phases": []},
@@ -289,6 +289,7 @@ class Stage70ProcessVideoFpsValidationTests(unittest.TestCase):
             [frame["time_seconds"] for frame in frames],
             [round(index / 30.0, 2) for index in indices],
         )
+        self.assertEqual(capture.read_calls, 1794)
         self.assertTrue(capture.released)
 
     def test_valid_fps_duration_over_limit_is_rejected_before_read(self):
@@ -299,6 +300,46 @@ class Stage70ProcessVideoFpsValidationTests(unittest.TestCase):
             process_video("fake.mp4", "form")
         self.assertEqual(raised.exception.status_code, 413)
         self.assertEqual(capture.read_calls, 0)
+        self.assertTrue(capture.released)
+
+
+    def test_invalid_fps_with_large_frame_count_stops_before_read(self):
+        expected_detail = "動画のFPSを取得できません。別形式の動画をお試しください。"
+        for fps in (0, None, float("nan"), float("inf"), -1):
+            with self.subTest(fps=fps):
+                process_video, capture, error_type = load_process_video_harness(
+                    fps, total_frames=100000
+                )
+                with self.assertRaises(error_type) as raised:
+                    process_video("fake.mp4", "form")
+                self.assertEqual(raised.exception.status_code, 422)
+                self.assertEqual(raised.exception.detail, expected_detail)
+                self.assertEqual(capture.read_calls, 0)
+                self.assertTrue(capture.released)
+
+    def test_capture_open_failure_releases_without_reading(self):
+        process_video, capture, error_type = load_process_video_harness(
+            30.0, total_frames=1800, capture_opened=False
+        )
+        with self.assertRaises(error_type) as raised:
+            process_video("fake.mp4", "form")
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(capture.read_calls, 0)
+        self.assertTrue(capture.released)
+
+    def test_analysis_exception_propagates_and_releases_capture(self):
+        class AnalysisFailure(RuntimeError):
+            pass
+
+        def fail_analysis(frame, pose):
+            raise AnalysisFailure("synthetic analysis failure")
+
+        process_video, capture, _ = load_process_video_harness(
+            30.0, total_frames=1800, analyze_frame_fn=fail_analysis
+        )
+        with self.assertRaisesRegex(AnalysisFailure, "synthetic analysis failure"):
+            process_video("fake.mp4", "form")
+        self.assertEqual(capture.read_calls, 1)
         self.assertTrue(capture.released)
 
 
