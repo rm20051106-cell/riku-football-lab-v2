@@ -1247,7 +1247,7 @@ def process_video(path: str, mode: str, camera_angle: str = "未選択", progres
         duration = total_frames / fps if fps > 0 else 0
         allowed_seconds = MAX_MATCH_SECONDS if mode == "match" else MAX_SECONDS
         if duration > allowed_seconds:
-                raise HTTPException(status_code=413, detail=f"動画が長すぎます。{mode}解析は{allowed_seconds}秒以内にしてください。")
+            raise HTTPException(status_code=413, detail=f"動画が長すぎます。{mode}解析は{allowed_seconds}秒以内にしてください。")
         # Match scanning remains unchanged; form analysis uses a separate 4fps bounded plan.
         if mode == "match":
             target_sample_rate = MATCH_SAMPLE_RATE
@@ -1299,7 +1299,6 @@ def process_video(path: str, mode: str, camera_angle: str = "未選択", progres
                                        **metrics})
                     if progress_callback and duration > 0:
                         progress_callback(min(90, 15 + int(75 * min(1.0, (current_frame_idx / fps if fps > 0 else 0) / duration))))
-        cap.release()
 
     finally:
         cap.release()
