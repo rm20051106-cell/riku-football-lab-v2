@@ -251,6 +251,23 @@ class MatchCaptureLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(capture.release_calls, 1)
 
+    def test_match_extra_frame_after_sample_limit_returns_413_and_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        capture.grab = lambda: True
+
+        def frames(*args):
+            yield 0, FakeFrame()
+
+        with self.assertRaises(FakeHTTPException) as raised:
+            self.run_match_with_frames(
+                capture,
+                frames,
+                sample_limit=1,
+            )
+
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(capture.release_calls, 1)
+
     def test_match_cvtcolor_failure_releases_capture(self):
         capture = FakeCapture(fps=30, total=300)
 
@@ -344,6 +361,26 @@ class DenseCandidateCaptureLifecycleTests(unittest.TestCase):
             fn("fake.mp4", max_samples=1)
         self.assertEqual(capture.release_calls, 1)
 
+    def test_candidate_pose_inference_failure_releases_capture(self):
+        capture = ReadableFakeCapture(fps=30, total=300)
+        namespace = common_namespace(capture)
+
+        configure_match_frame_namespace(
+            namespace,
+            iter(()),
+            detect_error=RuntimeError("candidate inference failed"),
+        )
+
+        fn = load_function("analyze_candidate_clip_dense", namespace)
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "candidate inference failed",
+        ):
+            fn("fake.mp4", max_samples=1)
+
+        self.assertEqual(capture.release_calls, 1)
+
     def test_candidate_open_failure_releases_capture(self):
         capture = FakeCapture(opened=False)
         with self.assertRaisesRegex(RuntimeError, "候補動画を開けませんでした"):
@@ -362,6 +399,25 @@ class DenseCandidateCaptureLifecycleTests(unittest.TestCase):
         capture = FakeCapture(fps=30, total=300)
         with self.assertRaises(RuntimeError):
             self.run_candidate(capture, options_error=True)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_landmarker_creation_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        namespace = common_namespace(capture)
+
+        def fail_create(options):
+            raise RuntimeError("candidate landmarker creation failed")
+
+        namespace["mp_vision"].PoseLandmarker.create_from_options = fail_create
+
+        fn = load_function("analyze_candidate_clip_dense", namespace)
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "candidate landmarker creation failed",
+        ):
+            fn("fake.mp4", max_samples=1)
+
         self.assertEqual(capture.release_calls, 1)
 
     def test_candidate_frame_read_failure_releases_capture(self):
