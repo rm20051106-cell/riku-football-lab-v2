@@ -1,0 +1,190 @@
+import ast
+import pathlib
+import unittest
+from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+def load_function(name, namespace):
+    node = next(
+        item for item in TREE.body
+        if isinstance(item, ast.FunctionDef) and item.name == name
+    )
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<capture-lifecycle>", "exec"), namespace)
+    return namespace[name]
+
+
+class FakeHTTPException(Exception):
+    def __init__(self, status_code, detail):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class FakeCapture:
+    def __init__(self, opened=True, fps=0, total=0, get_error=None, read_error=None):
+        self.opened = opened
+        self.fps = fps
+        self.total = total
+        self.get_error = get_error
+        self.read_error = read_error
+        self.release_calls = 0
+
+    def isOpened(self):
+        return self.opened
+
+    def get(self, prop):
+        if self.get_error == prop:
+            raise RuntimeError("metadata read failed")
+        return self.fps if prop == 1 else self.total
+
+    def set(self, *args):
+        return True
+
+    def read(self):
+        if self.read_error:
+            raise RuntimeError("frame read failed")
+        return False, None
+
+    def grab(self):
+        return False
+
+    def release(self):
+        self.release_calls += 1
+
+
+class FakeLandmarkerContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def common_namespace(capture, options_error=False, iterator_error=False):
+    def make_options(**kwargs):
+        if options_error:
+            raise RuntimeError("options construction failed")
+        return object()
+
+    def iter_frames(*args):
+        if iterator_error:
+            raise RuntimeError("sample iterator failed")
+        return iter(())
+
+    return {
+        "cv2": SimpleNamespace(
+            VideoCapture=lambda path: capture,
+            CAP_PROP_FPS=1,
+            CAP_PROP_FRAME_COUNT=2,
+            CAP_PROP_POS_FRAMES=3,
+        ),
+        "HTTPException": FakeHTTPException,
+        "RuntimeError": RuntimeError,
+        "MAX_MATCH_SECONDS": 1200,
+        "POSE_LANDMARKER_MODEL": "fake.task",
+        "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: True)),
+        "build_match_sampling_plan": lambda fps, total: {
+            "frame_interval": 1, "sampling_interval_seconds": 1,
+            "sample_limit": 10,
+        },
+        "mp_python": SimpleNamespace(BaseOptions=lambda **kwargs: object()),
+        "mp_vision": SimpleNamespace(
+            PoseLandmarkerOptions=make_options,
+            RunningMode=SimpleNamespace(VIDEO="VIDEO"),
+            PoseLandmarker=SimpleNamespace(create_from_options=lambda options: FakeLandmarkerContext()),
+        ),
+        "iter_sampled_video_frames": iter_frames,
+        "time": __import__("time"),
+        "associate_person_tracks": lambda *args, **kwargs: {
+            "provisional_track_count": 0, "tracks": [],
+        },
+    }
+
+
+class MatchCaptureLifecycleTests(unittest.TestCase):
+    def run_match(self, capture, **kwargs):
+        namespace = common_namespace(capture, **kwargs)
+        fn = load_function("process_match_video", namespace)
+        return fn("fake.mp4")
+
+    def test_match_open_failure_releases_capture(self):
+        capture = FakeCapture(opened=False)
+        with self.assertRaises(FakeHTTPException) as raised:
+            self.run_match(capture)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_fps_and_frame_count_read_failures_release_capture(self):
+        for prop in (1, 2):
+            with self.subTest(prop=prop):
+                capture = FakeCapture(get_error=prop)
+                with self.assertRaises(RuntimeError):
+                    self.run_match(capture)
+                self.assertEqual(capture.release_calls, 1)
+
+    def test_match_pose_options_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        with self.assertRaises(RuntimeError):
+            self.run_match(capture, options_error=True)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_sampling_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        with self.assertRaises(RuntimeError):
+            self.run_match(capture, iterator_error=True)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_no_detected_frames_keeps_existing_422_and_releases(self):
+        capture = FakeCapture(fps=30, total=300)
+        with self.assertRaises(FakeHTTPException) as raised:
+            self.run_match(capture)
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(capture.release_calls, 1)
+
+
+class DenseCandidateCaptureLifecycleTests(unittest.TestCase):
+    def run_candidate(self, capture, options_error=False):
+        namespace = common_namespace(capture, options_error=options_error)
+        fn = load_function("analyze_candidate_clip_dense", namespace)
+        return fn("fake.mp4", max_samples=1)
+
+    def test_candidate_open_failure_releases_capture(self):
+        capture = FakeCapture(opened=False)
+        with self.assertRaisesRegex(RuntimeError, "候補動画を開けませんでした"):
+            self.run_candidate(capture)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_fps_and_frame_count_read_failures_release_capture(self):
+        for prop in (1, 2):
+            with self.subTest(prop=prop):
+                capture = FakeCapture(get_error=prop)
+                with self.assertRaises(RuntimeError):
+                    self.run_candidate(capture)
+                self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_pose_options_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        with self.assertRaises(RuntimeError):
+            self.run_candidate(capture, options_error=True)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_frame_read_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300, read_error=True)
+        with self.assertRaises(RuntimeError):
+            self.run_candidate(capture)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_candidate_normal_empty_scan_preserves_result_and_releases(self):
+        capture = FakeCapture(fps=0, total=0)
+        result = self.run_candidate(capture)
+        self.assertEqual(result["sampled_frames"], 0)
+        self.assertEqual(result["sampling_rate_fps"], 1.5)
+        self.assertEqual(capture.release_calls, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
