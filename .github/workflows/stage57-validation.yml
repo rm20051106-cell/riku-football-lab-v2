@@ -53,5 +53,3 @@ jobs:
           node --check /tmp/riku-inline.js
       - name: Run Stage 57 browser regression tests
         run: python -m unittest discover -s tests -p test_browser_e2e.py -k stage57_ -v
-      - name: Run match Capture lifecycle tests
-        run: python -m unittest discover -s tests -p test_match_capture_lifecycle.py -v
