@@ -51,5 +51,7 @@ jobs:
           Path("/tmp/riku-inline.js").write_text("\n".join(scripts), encoding="utf-8")
           PY
           node --check /tmp/riku-inline.js
+      - name: Run Capture lifecycle regression tests
+        run: python -m unittest discover -s tests -p test_match_capture_lifecycle.py -v
       - name: Run Stage 57 browser regression tests
         run: python -m unittest discover -s tests -p test_browser_e2e.py -k stage57_ -v
