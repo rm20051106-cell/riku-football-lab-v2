@@ -287,6 +287,36 @@ class MatchCaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(capture.release_calls, 1)
 
 
+    def test_match_pose_model_missing_returns_503_and_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        namespace = common_namespace(capture)
+        namespace["os"].path.exists = lambda path: False
+        fn = load_function("process_match_video", namespace)
+
+        with self.assertRaises(FakeHTTPException) as raised:
+            fn("fake.mp4")
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("モデルが見つかりません", raised.exception.detail)
+        self.assertEqual(capture.release_calls, 1)
+
+    def test_match_progress_callback_failure_releases_capture(self):
+        capture = FakeCapture(fps=30, total=300)
+        namespace = common_namespace(capture)
+
+        def frames(*args):
+            yield 0, FakeFrame()
+
+        configure_match_frame_namespace(namespace, frames)
+        fn = load_function("process_match_video", namespace)
+
+        def fail_progress(progress):
+            raise RuntimeError("progress callback failed")
+
+        with self.assertRaisesRegex(RuntimeError, "progress callback failed"):
+            fn("fake.mp4", progress_callback=fail_progress)
+        self.assertEqual(capture.release_calls, 1)
+
+
 class DenseCandidateCaptureLifecycleTests(unittest.TestCase):
     def run_candidate(self, capture, options_error=False):
         namespace = common_namespace(capture, options_error=options_error)
