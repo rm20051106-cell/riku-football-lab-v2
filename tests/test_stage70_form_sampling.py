@@ -253,7 +253,7 @@ def load_process_video_harness(fps, total_frames, frame_limit=240, capture_opene
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]),
                  "<stage70-process-video>", "exec"), namespace)
-    return namespace["process_video"], capture, namespace["TestHTTPException"]
+    return namespace["process_video"], capture, namespace["HTTPException"]
 
 
 class Stage70ProcessVideoFpsValidationTests(unittest.TestCase):
